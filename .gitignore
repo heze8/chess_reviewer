@@ -1,0 +1,8 @@
+node_modules/
+dist/
+*.log
+*.err
+.DS_Store
+runtime-check.png
+Stockfish-master/
+stockfish.js-master/
