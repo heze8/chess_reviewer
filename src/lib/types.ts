@@ -88,9 +88,62 @@ export type ImportedGameSummary = {
   source: "chesscom" | "lichess";
   white: string;
   black: string;
+  playerColor: "white" | "black";
   result: string;
   opponent: string;
   timeControl: string;
   playedAt: string;
   pgn: string;
+};
+
+export type StrategyTheme =
+  | "opening_development"
+  | "king_safety"
+  | "piece_activity"
+  | "pawn_structure"
+  | "tactics"
+  | "endgame";
+
+export type StrategyPhase = "opening" | "middlegame" | "endgame";
+
+export type StrategySeverity = "note" | "inaccuracy" | "mistake" | "blunder";
+
+export type StrategyEvent = {
+  id: string;
+  profileId: string;
+  reviewId: string;
+  gameTitle: string;
+  ply: number;
+  moveNumber: number;
+  moveSan: string;
+  color: Color;
+  phase: StrategyPhase;
+  theme: StrategyTheme;
+  severity: StrategySeverity;
+  evalLoss: number;
+  fen: string;
+  bestMove?: string;
+  playedMove: string;
+  evidence: string;
+  createdAt: number;
+};
+
+export type StrategyCoachExample = {
+  eventId: string;
+  reviewId: string;
+  ply: number;
+  move: string;
+  evidence: string;
+};
+
+export type StrategyCoachCard = {
+  id: string;
+  theme: StrategyTheme;
+  title: string;
+  summary: string;
+  examples: StrategyCoachExample[];
+  trainingHabit: string;
+  reviewPrompt: string;
+  confidence: "low" | "medium" | "high";
+  source: "llm" | "fallback";
 };

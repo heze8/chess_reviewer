@@ -188,6 +188,7 @@ function toChessComSummary(game: ChessComGame, username: string): ImportedGameSu
   const white = game.white?.username ?? "White";
   const black = game.black?.username ?? "Black";
   const userIsWhite = white.toLowerCase() === username.toLowerCase();
+  const playerColor = userIsWhite ? "white" : "black";
   const result = userIsWhite ? game.white?.result : game.black?.result;
 
   return {
@@ -195,6 +196,7 @@ function toChessComSummary(game: ChessComGame, username: string): ImportedGameSu
     source: "chesscom",
     white,
     black,
+    playerColor,
     result: result ?? "*",
     opponent: userIsWhite ? black : white,
     timeControl: game.time_control ?? "unknown",
@@ -207,6 +209,7 @@ function toLichessSummary(game: LichessGame, username: string): ImportedGameSumm
   const white = game.players?.white?.user?.name ?? "White";
   const black = game.players?.black?.user?.name ?? "Black";
   const userIsWhite = white.toLowerCase() === username.toLowerCase();
+  const playerColor = userIsWhite ? "white" : "black";
   const result = game.winner ? (game.winner === "white" ? "1-0" : "0-1") : "1/2-1/2";
 
   return {
@@ -214,6 +217,7 @@ function toLichessSummary(game: LichessGame, username: string): ImportedGameSumm
     source: "lichess",
     white,
     black,
+    playerColor,
     result,
     opponent: userIsWhite ? black : white,
     timeControl: game.speed ?? game.perf ?? "unknown",

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { DragEvent, FormEvent } from "react";
-import type { Square } from "chess.js";
+import type { CSSProperties, DragEvent, FormEvent } from "react";
+import { Chess, type Square } from "chess.js";
 import { Chessboard } from "react-chessboard";
 import {
   ANALYSIS_DEPTH,
@@ -17,17 +17,60 @@ import {
 } from "./lib/classify";
 import { StockfishClient } from "./lib/engine/stockfishClient";
 import { importFromText, listRecentGames } from "./lib/importers";
+import {
+  buildDeterministicCoachCards,
+  DEFAULT_COACH_MODEL,
+  generateStrategyCoachCards,
+  readOpenAiApiKey,
+  saveOpenAiApiKey,
+} from "./lib/openaiCoach";
 import { formatMoveNumber, parsePgn, samplePgn, uciToSquares } from "./lib/pgn";
-import type { Classification, ImportedGameSummary, MoveReview, ReviewData } from "./lib/types";
+import {
+  extractStrategyEvents,
+  getStrategyStats,
+  getThemeLabel,
+  STRATEGY_PROFILE_VERSION,
+} from "./lib/strategy";
+import {
+  readStrategyCards,
+  readStrategyEvents,
+  saveStrategyGame,
+  writeStrategyCards,
+} from "./lib/strategyStore";
+import type {
+  Classification,
+  ImportedGameSummary,
+  MoveReview,
+  ReviewData,
+  StrategyCoachCard,
+  StrategyEvent,
+} from "./lib/types";
 
 type Orientation = "white" | "black";
 type ImportSource = "chesscom" | "lichess";
 type BoardArrow = [Square, Square, string];
+type CandidateStatus = "idle" | "loading" | "ready" | "empty" | "error";
+type CandidateMove = {
+  uci: string;
+  from: Square;
+  to: Square;
+  san: string;
+  scoreCp: number;
+  lossCp: number;
+  label: string;
+  rank: number;
+  quality: "best" | "good" | "okay" | "bad";
+};
+type CandidateMoveScore = Pick<CandidateMove, "uci" | "from" | "to" | "san" | "scoreCp">;
 
 type AnalysisProgress = {
   phase: "idle" | "cache" | "analyzing" | "complete" | "error";
   analyzed: number;
   total: number;
+  message: string;
+};
+type CoachStatus = {
+  phase: "idle" | "loading" | "ready" | "error";
   message: string;
 };
 
@@ -45,6 +88,8 @@ const classificationOrder: Classification[] = [
   "pending",
   "error",
 ];
+const CANDIDATE_DEPTH = 7;
+const MAX_CANDIDATES = 6;
 
 function App() {
   const [importText, setImportText] = useState(samplePgn);
@@ -65,6 +110,16 @@ function App() {
     total: 0,
     message: "Ready",
   });
+  const [selectedSquare, setSelectedSquare] = useState<Square | null>(null);
+  const [candidateMoves, setCandidateMoves] = useState<CandidateMove[]>([]);
+  const [candidateStatus, setCandidateStatus] = useState<CandidateStatus>("idle");
+  const [strategyEvents, setStrategyEvents] = useState<StrategyEvent[]>([]);
+  const [coachCards, setCoachCards] = useState<StrategyCoachCard[]>([]);
+  const [apiKey, setApiKey] = useState(() => readOpenAiApiKey());
+  const [coachStatus, setCoachStatus] = useState<CoachStatus>({
+    phase: "idle",
+    message: "Analyze games to build a strategy profile.",
+  });
   const engineRef = useRef<StockfishClient | null>(null);
 
   const selectedMove = selectedPly > 0 ? review.moves[selectedPly - 1] : null;
@@ -72,6 +127,9 @@ function App() {
   const gameTitle = `${review.headers.White ?? "White"} vs ${review.headers.Black ?? "Black"}`;
   const currentEval = selectedMove?.evalAfter ?? 0;
   const whiteEvalShare = clamp(50 + currentEval * 6, 5, 95);
+  const strategyStats = useMemo(() => getStrategyStats(strategyEvents), [strategyEvents]);
+  const shownCoachCards = coachCards.length > 0 ? coachCards : buildDeterministicCoachCards(strategyEvents);
+  const canGenerateCoach = strategyEvents.length > 0 && coachStatus.phase !== "loading";
 
   const counts = useMemo(() => {
     return review.moves.reduce<Record<Classification, number>>(
@@ -98,11 +156,68 @@ function App() {
       .slice(0, 6);
   }, [review.moves]);
 
-  const boardArrows = useMemo(() => buildBoardArrows(selectedMove), [selectedMove]);
+  const candidateArrows = useMemo(() => buildCandidateArrows(candidateMoves), [candidateMoves]);
+  const boardArrows = useMemo(
+    () => (candidateArrows.length > 0 ? candidateArrows : buildBoardArrows(selectedMove)),
+    [candidateArrows, selectedMove],
+  );
+  const boardSquareStyles = useMemo(
+    () => buildBoardSquareStyles(selectedSquare, candidateMoves),
+    [selectedSquare, candidateMoves],
+  );
 
   useEffect(() => {
     return () => engineRef.current?.terminate();
   }, []);
+
+  useEffect(() => {
+    let mounted = true;
+    const profileId = getStrategyProfileId(username, importSource);
+
+    readStrategyEvents(profileId)
+      .then((events) => {
+        if (mounted) setStrategyEvents(events);
+      })
+      .catch((strategyError: unknown) => {
+        if (!mounted) return;
+        setCoachStatus({
+          phase: "error",
+          message:
+            strategyError instanceof Error
+              ? strategyError.message
+              : "Could not load the strategy profile.",
+        });
+      });
+
+    return () => {
+      mounted = false;
+    };
+  }, [username, importSource]);
+
+  useEffect(() => {
+    let mounted = true;
+    const key = getStrategyProfileKey(username, importSource);
+
+    readStrategyCards(key)
+      .then((cards) => {
+        if (mounted && cards) {
+          setCoachCards(cards);
+          setCoachStatus({
+            phase: "ready",
+            message: `Loaded saved ${cards[0]?.source === "llm" ? "AI" : "local"} strategy cards.`,
+          });
+        } else if (mounted) {
+          setCoachCards([]);
+        }
+      })
+      .catch(() => {
+        if (mounted) setCoachCards([]);
+      });
+
+    return () => {
+      mounted = false;
+    };
+  }, [username, importSource]);
 
   useEffect(() => {
     const abortController = new AbortController();
@@ -122,6 +237,22 @@ function App() {
 
     return () => abortController.abort();
   }, [analysisRun]);
+
+  useEffect(() => {
+    setSelectedSquare(null);
+    setCandidateMoves([]);
+    setCandidateStatus("idle");
+  }, [currentPosition]);
+
+  useEffect(() => {
+    if (!selectedSquare) return;
+
+    const abortController = new AbortController();
+
+    analyzePieceCandidates(selectedSquare, currentPosition, abortController.signal);
+
+    return () => abortController.abort();
+  }, [selectedSquare, currentPosition]);
 
   async function runAnalysis(targetReview: ReviewData, signal: AbortSignal) {
     setProgress({
@@ -149,6 +280,7 @@ function App() {
         total: cachedReview.moves.length,
         message: "Loaded saved Stockfish analysis",
       });
+      await recordStrategyProfile(cachedReview);
       return;
     }
 
@@ -220,6 +352,7 @@ function App() {
     }
 
     await writeCachedReview(cacheKey, workingReview);
+    await recordStrategyProfile(workingReview);
     setProgress({
       phase: "complete",
       analyzed: workingReview.moves.length,
@@ -274,9 +407,13 @@ function App() {
     }
   }
 
-  function loadPgn(pgn: string) {
+  function loadPgn(pgn: string, preferredOrientation?: Orientation) {
     const parsed = parsePgn(pgn);
+    const nextOrientation =
+      preferredOrientation ?? inferOrientationForUsername(parsed.headers, username);
+
     setReview(parsed);
+    if (nextOrientation) setOrientation(nextOrientation);
     setSelectedPly(0);
     setError("");
     setAnalysisRun((run) => run + 1);
@@ -291,12 +428,173 @@ function App() {
     setSelectedPly(clamp(nextPly, 0, review.moves.length));
   }
 
+  function handleSquareClick(square: Square) {
+    if (
+      square === selectedSquare &&
+      (candidateStatus === "loading" || candidateMoves.length > 0)
+    ) {
+      return;
+    }
+
+    const chess = new Chess(currentPosition);
+    const piece = chess.get(square);
+
+    if (!piece || piece.color !== chess.turn()) {
+      setSelectedSquare(null);
+      setCandidateMoves([]);
+      setCandidateStatus("idle");
+      return;
+    }
+
+    const legalMoves = chess.moves({ square, verbose: true });
+    if (legalMoves.length === 0) {
+      setSelectedSquare(square);
+      setCandidateMoves([]);
+      setCandidateStatus("empty");
+      return;
+    }
+
+    setSelectedSquare(square);
+    setCandidateMoves([]);
+    setCandidateStatus("loading");
+  }
+
+  async function analyzePieceCandidates(square: Square, fen: string, signal: AbortSignal) {
+    const chess = new Chess(fen);
+    const piece = chess.get(square);
+    const legalMoves = chess.moves({ square, verbose: true });
+
+    if (!piece || piece.color !== chess.turn() || legalMoves.length === 0) {
+      setCandidateMoves([]);
+      setCandidateStatus(piece ? "empty" : "idle");
+      return;
+    }
+
+    try {
+      const uciMoves = legalMoves.map((move) => `${move.from}${move.to}${move.promotion ?? ""}`);
+      const moveByUci = new Map(
+        legalMoves.map((move) => [`${move.from}${move.to}${move.promotion ?? ""}`, move]),
+      );
+      const analysis = await getEngine().analyze({
+        fen,
+        depth: CANDIDATE_DEPTH,
+        multiPv: Math.min(MAX_CANDIDATES, legalMoves.length),
+        searchMoves: uciMoves,
+        signal,
+      });
+
+      if (signal.aborted) return;
+
+      const moverSign = chess.turn() === "w" ? 1 : -1;
+      const scoredCandidates = analysis.lines
+        .map((line, index) => {
+          const uci = line.pv[0] ?? (index === 0 ? analysis.bestMove : "");
+          const move = moveByUci.get(uci);
+          if (!move) return null;
+
+          const scoreCp = Math.round(line.whiteCentipawns * moverSign);
+          return {
+            uci,
+            from: move.from,
+            to: move.to,
+            san: move.san,
+            scoreCp,
+          } satisfies CandidateMoveScore;
+        })
+        .filter((candidate): candidate is CandidateMoveScore => candidate !== null)
+        .sort((left, right) => right.scoreCp - left.scoreCp);
+
+      const bestScore = scoredCandidates[0]?.scoreCp ?? 0;
+      const candidates = scoredCandidates
+        .map((candidate, index) => {
+          const lossCp = Math.max(0, bestScore - candidate.scoreCp);
+          return {
+            ...candidate,
+            lossCp,
+            label: formatCandidateLossLabel(lossCp),
+            rank: index + 1,
+            quality: getCandidateQuality(lossCp),
+          } satisfies CandidateMove;
+        })
+        .slice(0, MAX_CANDIDATES);
+
+      setCandidateMoves(candidates);
+      setCandidateStatus(candidates.length > 0 ? "ready" : "empty");
+    } catch (candidateError) {
+      if (signal.aborted) return;
+      setCandidateMoves([]);
+      setCandidateStatus("error");
+    }
+  }
+
   function getEngine() {
     if (!engineRef.current) {
       engineRef.current = new StockfishClient();
     }
 
     return engineRef.current;
+  }
+
+  async function recordStrategyProfile(analyzedReview: ReviewData) {
+    const profileId = getStrategyProfileId(username, importSource);
+    const events = extractStrategyEvents(analyzedReview, {
+      playerColor: inferOrientationForUsername(analyzedReview.headers, username),
+      profileId,
+    });
+
+    await saveStrategyGame(analyzedReview, events, profileId);
+    const storedEvents = await readStrategyEvents(profileId);
+    const fallbackCards = buildDeterministicCoachCards(storedEvents);
+    setStrategyEvents(storedEvents);
+    setCoachCards((currentCards) => (currentCards.length > 0 ? currentCards : fallbackCards));
+    setCoachStatus({
+      phase: "ready",
+      message:
+        storedEvents.length > 0
+          ? "Strategy evidence updated from analyzed games."
+          : "No strategy events found yet. Analyze more games with meaningful eval swings.",
+    });
+  }
+
+  async function handleGenerateCoach() {
+    if (!canGenerateCoach) return;
+
+    setCoachStatus({
+      phase: "loading",
+      message: apiKey.trim()
+        ? `Asking ${DEFAULT_COACH_MODEL} for grounded strategy cards.`
+        : "No API key saved. Showing local fallback cards.",
+    });
+
+    try {
+      let cards: StrategyCoachCard[];
+      if (apiKey.trim()) {
+        saveOpenAiApiKey(apiKey);
+        cards = await generateStrategyCoachCards(strategyEvents, apiKey);
+      } else {
+        cards = buildDeterministicCoachCards(strategyEvents);
+      }
+
+      setCoachCards(cards);
+      await writeStrategyCards(getStrategyProfileKey(username, importSource), cards);
+      setCoachStatus({
+        phase: "ready",
+        message:
+          cards[0]?.source === "llm"
+            ? "AI strategy cards generated from local evidence."
+            : "Local fallback strategy cards generated.",
+      });
+    } catch (coachError) {
+      const fallbackCards = buildDeterministicCoachCards(strategyEvents);
+      setCoachCards(fallbackCards);
+      setCoachStatus({
+        phase: "error",
+        message:
+          coachError instanceof Error
+            ? `${coachError.message} Showing local fallback cards.`
+            : "Could not generate AI coaching. Showing local fallback cards.",
+      });
+    }
   }
 
   return (
@@ -356,8 +654,40 @@ function App() {
                   }}
                   customDarkSquareStyle={{ backgroundColor: "#5b8c78" }}
                   customLightSquareStyle={{ backgroundColor: "#edf3ef" }}
+                  customSquareStyles={boardSquareStyles}
                   customArrows={boardArrows}
+                  onPieceClick={(_, square) => handleSquareClick(square)}
+                  onSquareClick={handleSquareClick}
                 />
+                {selectedSquare && candidateStatus === "loading" ? (
+                  <div className="candidate-overlay" aria-hidden="true">
+                    <div
+                      className="candidate-loader"
+                      style={squareOverlayStyle(selectedSquare, orientation)}
+                    >
+                      <span />
+                    </div>
+                  </div>
+                ) : null}
+                {candidateMoves.length > 0 ? (
+                  <div className="candidate-overlay" aria-hidden="true">
+                    {candidateMoves.map((candidate) => (
+                      <div
+                        key={candidate.uci}
+                        className="candidate-marker"
+                        style={squareOverlayStyle(candidate.to, orientation)}
+                      >
+                        <span
+                          className={`candidate-badge ${
+                            candidate.quality
+                          } ${candidate.rank === 1 ? "top" : ""}`}
+                        >
+                          {candidate.label}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
               </div>
             </div>
 
@@ -492,7 +822,7 @@ function App() {
                       type="button"
                       onClick={() => {
                         setImportText(game.pgn);
-                        loadPgn(game.pgn);
+                        loadPgn(game.pgn, game.playerColor);
                       }}
                     >
                       <span>
@@ -538,33 +868,87 @@ function App() {
             </div>
           </section>
 
-          <section className="summary-panel" aria-label="Review summary">
+          <section className="summary-panel strategy-panel" aria-label="Strategy profile">
             <div className="section-heading">
               <div>
-                <p className="eyebrow">Summary</p>
-                <h2>Teaching Queue</h2>
+                <p className="eyebrow">Strategy Profile</p>
+                <h2>Pattern Cards</h2>
+              </div>
+              <div className={`strategy-status ${coachStatus.phase}`}>{coachStatus.message}</div>
+            </div>
+
+            <div className="strategy-stats">
+              <div className="stat">
+                <span>Games</span>
+                <strong>{strategyStats.games}</strong>
+              </div>
+              <div className="stat">
+                <span>Events</span>
+                <strong>{strategyStats.events}</strong>
+              </div>
+              <div className="stat">
+                <span>Loss</span>
+                <strong>{strategyStats.totalLoss}</strong>
               </div>
             </div>
-            <div className="stats-grid">
-              {classificationOrder
-                .filter((classification) => counts[classification] > 0)
-                .map((classification) => (
-                  <div key={classification} className="stat">
-                    <span>{classificationLabels[classification]}</span>
-                    <strong>{counts[classification]}</strong>
-                  </div>
-                ))}
+
+            <div className="coach-settings">
+              <input
+                type="password"
+                value={apiKey}
+                onChange={(event) => setApiKey(event.target.value)}
+                placeholder="OpenAI API key for local AI coach"
+                aria-label="OpenAI API key"
+              />
+              <button
+                className="ghost-button"
+                type="button"
+                disabled={!canGenerateCoach}
+                onClick={handleGenerateCoach}
+              >
+                {coachStatus.phase === "loading" ? "Generating..." : "Generate strategy coach"}
+              </button>
             </div>
-            <div className="key-moments">
-              {keyMoments.length > 0 ? (
-                keyMoments.map((move) => (
-                  <button key={`key-${move.ply}`} type="button" onClick={() => goToPly(move.ply)}>
-                    <span>{formatMoveNumber(move)}</span>
-                    <small>{move.title}</small>
-                  </button>
+            <p className="drop-hint">
+              Browser key storage is for local development. Use a server proxy before hosting publicly.
+            </p>
+
+            <div className="strategy-cards">
+              {shownCoachCards.length > 0 ? (
+                shownCoachCards.map((card) => (
+                  <article key={card.id} className="strategy-card">
+                    <div className="strategy-card-header">
+                      <span>{getThemeLabel(card.theme)}</span>
+                      <small>{card.source === "llm" ? "AI coach" : "Local coach"} / {card.confidence}</small>
+                    </div>
+                    <h3>{card.title}</h3>
+                    <p>{card.summary}</p>
+                    <div className="strategy-examples">
+                      {card.examples.map((example) => (
+                        <button
+                          key={example.eventId}
+                          type="button"
+                          onClick={() => goToPly(example.ply)}
+                        >
+                          <span>{example.move}</span>
+                          <small>{example.evidence}</small>
+                        </button>
+                      ))}
+                    </div>
+                    <div className="strategy-habit">
+                      <span>Training habit</span>
+                      <p>{card.trainingHabit}</p>
+                    </div>
+                    <div className="strategy-habit">
+                      <span>Review prompt</span>
+                      <p>{card.reviewPrompt}</p>
+                    </div>
+                  </article>
                 ))
               ) : (
-                <p className="empty-state">Stockfish is still building the teaching queue.</p>
+                <div className="empty-state">
+                  Analyze a game with eval swings to create local strategy evidence.
+                </div>
               )}
             </div>
           </section>
@@ -594,8 +978,102 @@ function buildBoardArrows(move: MoveReview | null) {
   return arrows;
 }
 
+function buildCandidateArrows(candidates: CandidateMove[]) {
+  return candidates.map<BoardArrow>((candidate) => [
+    candidate.from,
+    candidate.to,
+    getCandidateColor(candidate.quality),
+  ]);
+}
+
+function buildBoardSquareStyles(selectedSquare: Square | null, candidates: CandidateMove[]) {
+  const styles: Record<string, CSSProperties> = {};
+
+  if (selectedSquare) {
+    styles[selectedSquare] = {
+      boxShadow: "inset 0 0 0 4px rgba(212, 154, 47, 0.95)",
+    };
+  }
+
+  for (const candidate of candidates) {
+    const existing = styles[candidate.to] ?? {};
+    styles[candidate.to] = {
+      ...existing,
+      backgroundImage:
+        candidate.quality === "bad"
+          ? "radial-gradient(circle, rgba(218, 78, 65, 0.36) 0 34%, transparent 36%)"
+          : candidate.quality === "okay"
+            ? "radial-gradient(circle, rgba(212, 154, 47, 0.38) 0 34%, transparent 36%)"
+            : "radial-gradient(circle, rgba(70, 178, 104, 0.42) 0 34%, transparent 36%)",
+      boxShadow: `${existing.boxShadow ? `${existing.boxShadow}, ` : ""}inset 0 0 0 3px ${
+        candidate.quality === "bad"
+          ? "rgba(218, 78, 65, 0.54)"
+          : candidate.quality === "okay"
+            ? "rgba(212, 154, 47, 0.58)"
+            : "rgba(55, 154, 88, 0.58)"
+      }`,
+    };
+  }
+
+  return styles;
+}
+
+function squareOverlayStyle(square: Square, orientation: Orientation): CSSProperties {
+  const file = square.charCodeAt(0) - "a".charCodeAt(0);
+  const rank = Number(square[1]);
+  const orientedFile = orientation === "white" ? file : 7 - file;
+  const orientedRank = orientation === "white" ? 8 - rank : rank - 1;
+
+  return {
+    left: `${orientedFile * 12.5}%`,
+    top: `${orientedRank * 12.5}%`,
+  };
+}
+
+function formatCandidateLossLabel(lossCp: number) {
+  if (lossCp <= 5) return "Best";
+  return `-${lossCp}`;
+}
+
+function getCandidateQuality(lossCp: number): CandidateMove["quality"] {
+  if (lossCp <= 5) return "best";
+  if (lossCp <= 25) return "good";
+  if (lossCp <= 80) return "okay";
+  return "bad";
+}
+
+function getCandidateColor(quality: CandidateMove["quality"]) {
+  if (quality === "bad") return "rgba(218, 78, 65, 0.72)";
+  if (quality === "okay") return "rgba(212, 154, 47, 0.74)";
+  return "rgba(55, 154, 88, 0.75)";
+}
+
 function clamp(value: number, min: number, max: number) {
   return Math.max(min, Math.min(max, value));
+}
+
+function inferOrientationForUsername(
+  headers: Record<string, string>,
+  username: string,
+): Orientation | undefined {
+  const cleanUsername = username.trim().toLowerCase();
+  if (!cleanUsername) return undefined;
+
+  if (headers.White?.trim().toLowerCase() === cleanUsername) return "white";
+  if (headers.Black?.trim().toLowerCase() === cleanUsername) return "black";
+  return undefined;
+}
+
+function getStrategyProfileKey(username: string, source: ImportSource) {
+  return {
+    username: username.trim() || undefined,
+    source,
+    version: STRATEGY_PROFILE_VERSION,
+  };
+}
+
+function getStrategyProfileId(username: string, source: ImportSource) {
+  return `${STRATEGY_PROFILE_VERSION}:${source}:${username.trim().toLowerCase() || "anonymous"}`;
 }
 
 export default App;
